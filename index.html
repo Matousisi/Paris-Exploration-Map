@@ -41,6 +41,9 @@
   input[type=range] { width: 100%; accent-color: #22ff88; }
   .stats { font-size: 11px; color: #9aa4b2; margin-top: 10px; line-height: 1.6; border-top: 1px solid #232a37; padding-top: 8px; }
   .stats b { color: #dfe4ec; }
+  button.orange { background: #2a1c0e; border-color: #ff9f1c66; color: #ffcf9a; }
+  button.orange.active { background: #ff9f1c; color: #1a0e00; border-color: #ff9f1c; }
+  .status { font-size: 10.5px; color: #ffcf9a; margin-top: 6px; min-height: 14px; line-height: 1.5; }
   .bar { height: 8px; background: #161b23; border: 1px solid #232a37; border-radius: 5px; margin: 7px 0 3px; overflow: hidden; }
   .bar i { display: block; height: 100%; background: linear-gradient(90deg, #22ff88, #4dc9ff); border-radius: 5px; transition: width .4s; }
   .legend { display: flex; gap: 10px; margin-top: 8px; font-size: 10.5px; color: #9aa4b2; flex-wrap: wrap; }
@@ -74,6 +77,7 @@
     <button id="btnPan">🖐 Naviguer</button>
     <button id="btnErase">🧽 Gommer</button>
     <button id="btnSnap" class="active">🧲 Aimant</button>
+    <button id="btnStart" class="orange">🧭 Départ</button>
   </div>
 
   <div class="lbl">Couleur</div>
@@ -116,6 +120,19 @@
   </div>
   <input type="file" id="fileImp" accept=".geojson,.json" style="display:none" />
 
+  <div class="lbl">Itinéraire des rues restantes</div>
+  <div class="row" style="align-items:center">
+    <span style="font-size:10.5px;color:#9aa4b2">Distance visée :</span>
+    <input id="targetKm" type="number" value="10" min="2" max="200" step="1"
+      style="width:64px;background:#161b23;border:1px solid #2a3140;border-radius:6px;color:#dfe4ec;padding:4px 6px;font-size:11px;" />
+    <span style="font-size:10.5px;color:#9aa4b2">km</span>
+  </div>
+  <div class="row">
+    <button id="btnGpx" disabled style="opacity:.5">⬇ GPX</button>
+    <button id="btnRouteClear">Effacer l'itinéraire</button>
+  </div>
+
+  <div class="status" id="status"></div>
   <div class="stats" id="stats"></div>
 </div>
 
@@ -237,7 +254,8 @@
       glyphs: "https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf",
       sources: {
         ofm: { type: "vector", url: "https://tiles.openfreemap.org/planet" },
-        user: { type: "geojson", data: fc() }
+        user: { type: "geojson", data: fc() },
+        route: { type: "geojson", data: { type: "FeatureCollection", features: [] } }
       },
       layers: [
         { id: "bg", type: "background", paint: { "background-color": "#000" } },
@@ -295,6 +313,13 @@
               11, ["*", 0.9, ["get", "width"]],
               14, ["*", 1.3, ["get", "width"]],
               17, ["*", 1.7, ["get", "width"]]],
+            "line-opacity": 0.95
+          } },
+        { id: "route-line", type: "line", source: "route",
+          layout: { "line-cap": "round", "line-join": "round" },
+          paint: {
+            "line-color": "#ff9f1c",
+            "line-width": ["interpolate", ["linear"], ["zoom"], 12, 2.5, 16, 5],
             "line-opacity": 0.95
           } }
       ]
@@ -464,6 +489,9 @@
       else { segCoords.push([ll2.lng, ll2.lat]); renderAll(); }
     } else if (mode === "erase") {
       eraseAt(e);
+    } else if (mode === "start") {
+      var ll3 = unproject(e);
+      computeRoute([ll3.lng, ll3.lat]);
     }
   });
   canvas.addEventListener("pointermove", function (e) {
@@ -567,13 +595,235 @@
     update();
   }
 
+  /* ===== Itinéraire : rues restantes (problème du facteur chinois, glouton) ===== */
+  var routeCoords = [];
+  function setStatus(t) { var el = document.getElementById("status"); if (el) el.innerHTML = t || ""; }
+  function setRoute() {
+    var src = map.getSource("route");
+    if (!src) return;
+    src.setData(routeCoords.length > 1 ? {
+      type: "FeatureCollection",
+      features: [{ type: "Feature", properties: {}, geometry: { type: "LineString", coordinates: routeCoords } }]
+    } : { type: "FeatureCollection", features: [] });
+  }
+
+  var CELL = 0.0004;
+  function gkey(p) { return Math.round(p[0] / CELL) + "_" + Math.round(p[1] / CELL); }
+  function buildGrid(pts) {
+    var g = {};
+    pts.forEach(function (p) {
+      var k = gkey(p);
+      (g[k] = g[k] || []).push(p);
+    });
+    return g;
+  }
+  function nearGrid(g, p, rMeters) {
+    var r = Math.ceil(rMeters / (CELL * 82000));
+    var gx = Math.round(p[0] / CELL), gy = Math.round(p[1] / CELL);
+    for (var i = -r; i <= r; i++) for (var j = -r; j <= r; j++) {
+      var cell = g[(gx + i) + "_" + (gy + j)];
+      if (cell) for (var k = 0; k < cell.length; k++) {
+        if (distM(p, cell[k]) < rMeters) return true;
+      }
+    }
+    return false;
+  }
+
+  /* Tas binaire pour Dijkstra (réseau parisien volumineux) */
+  function MinHeap() { this.a = []; }
+  MinHeap.prototype.push = function (d, v) {
+    var a = this.a; a.push([d, v]);
+    var i = a.length - 1;
+    while (i > 0) {
+      var p = (i - 1) >> 1;
+      if (a[p][0] <= a[i][0]) break;
+      var t = a[p]; a[p] = a[i]; a[i] = t; i = p;
+    }
+  };
+  MinHeap.prototype.pop = function () {
+    var a = this.a, top = a[0], last = a.pop();
+    if (a.length) {
+      a[0] = last;
+      var i = 0;
+      while (true) {
+        var l = 2 * i + 1, r = l + 1, m = i;
+        if (l < a.length && a[l][0] < a[m][0]) m = l;
+        if (r < a.length && a[r][0] < a[m][0]) m = r;
+        if (m === i) break;
+        var t = a[m]; a[m] = a[i]; a[i] = t; i = m;
+      }
+    }
+    return top;
+  };
+
+  /* Réseau de rues de Paris (chargé une seule fois, mis en cache) */
+  var netCache = null;
+  async function loadNetwork() {
+    if (netCache) return netCache;
+    setStatus("⏳ Téléchargement du réseau de rues de Paris (Overpass)… gros réseau, 1 à 3 min");
+    var q = '[out:json][timeout:180];area(360071525)->.a;' +
+      'way["highway"](area.a)["highway"!~"^(footway|path|steps|pedestrian|track|cycleway|bridleway|service|construction|proposed|raceway)$"]["access"!~"^(private|no)$"];out geom;';
+    var o = await fetchJson("https://overpass-api.de/api/interpreter?data=" + encodeURIComponent(q));
+    var ways = (o.elements || []).filter(function (w) { return w.geometry && w.geometry.length > 1; });
+    if (!ways.length) throw new Error("Le réseau de rues renvoyé est vide. Réessayez dans quelques minutes.");
+    var nodes = {}, edges = [];
+    function nk(c) {
+      var lon = (typeof c.lon === "number") ? c.lon : c[0];
+      var lat = (typeof c.lat === "number") ? c.lat : c[1];
+      return Math.round(lon * 1e6) + "," + Math.round(lat * 1e6);
+    }
+    ways.forEach(function (w) {
+      for (var i = 0; i < w.geometry.length - 1; i++) {
+        var a = w.geometry[i], b = w.geometry[i + 1];
+        var ka = nk(a), kb = nk(b);
+        if (ka === kb) continue;
+        if (!nodes[ka]) nodes[ka] = { c: [(typeof a.lon === "number") ? a.lon : a[0], (typeof a.lat === "number") ? a.lat : a[1]], adj: [] };
+        if (!nodes[kb]) nodes[kb] = { c: [(typeof b.lon === "number") ? b.lon : b[0], (typeof b.lat === "number") ? b.lat : b[1]], adj: [] };
+        var e = { ka: ka, kb: kb, len: distM(nodes[ka].c, nodes[kb].c), covered: false };
+        edges.push(e);
+        nodes[ka].adj.push({ e: e, other: kb });
+        nodes[kb].adj.push({ e: e, other: ka });
+      }
+    });
+    netCache = { nodes: nodes, edges: edges, ways: ways };
+    return netCache;
+  }
+
+  async function computeRoute(startLL) {
+    if (routing2) return;
+    routing2 = true;
+    try {
+      var net = await loadNetwork();
+      var nodes = net.nodes, edges = net.edges, ways = net.ways;
+
+      setStatus("⏳ Analyse de vos rues déjà courues…");
+      var spts = [];
+      strokes.forEach(function (s) {
+        if (s.color !== "#22ff88" && s.color !== VIOLET) return;
+        for (var i = 0; i < s.coords.length - 1; i++) {
+          var a = s.coords[i], b = s.coords[i + 1];
+          var d = distM(a, b);
+          spts.push(a);
+          var n = Math.max(1, Math.floor(d / 15));
+          for (var j = 1; j <= n; j++) {
+            spts.push([a[0] + (b[0] - a[0]) * j / n, a[1] + (b[1] - a[1]) * j / n]);
+          }
+        }
+      });
+      var grid = buildGrid(spts);
+      var ptsCount = spts.length;
+      var uncovered = 0, totalLen = 0, coveredLen = 0;
+      edges.forEach(function (e) {
+        totalLen += e.len;
+        var mid = [(nodes[e.ka].c[0] + nodes[e.kb].c[0]) / 2, (nodes[e.ka].c[1] + nodes[e.kb].c[1]) / 2];
+        e.covered = nearGrid(grid, mid, 18);
+        if (!e.covered) uncovered++; else coveredLen += e.len;
+      });
+
+      if (!uncovered || !edges.length) {
+        setStatus("❌ Réseau vide ou entièrement couvert — " + ways.length + " rues, " + edges.length + " tronçons, " +
+          ptsCount + " points de trace. Si vous n'avez rien tracé, c'est un bug : réessayez.");
+        routing2 = false;
+        return;
+      }
+
+      function nearestNode(ll) {
+        var bk = null, bd = 1e18;
+        for (var k in nodes) {
+          var d = distM(ll, nodes[k].c);
+          if (d < bd) { bd = d; bk = k; }
+        }
+        return bk;
+      }
+      var cur = nearestNode(startLL);
+      var route = [nodes[cur].c];
+      var remaining = uncovered;
+      var guard = 0;
+      var target = parseFloat((document.getElementById("targetKm") || {}).value) || 10;
+      var km = 0;
+      function pushNode(k) {
+        var c = nodes[k].c;
+        km += distM(route[route.length - 1], c) / 1000;
+        route.push(c);
+      }
+
+      function dijkstraToUncovered(src) {
+        var dist = {}, prev = {}, heap = new MinHeap();
+        dist[src] = 0;
+        heap.push(0, src);
+        function hasUncovered(k) {
+          var adj = nodes[k].adj;
+          for (var i = 0; i < adj.length; i++) if (!adj[i].e.covered) return true;
+          return false;
+        }
+        while (heap.a.length) {
+          var top = heap.pop();
+          var k = top[1], d = top[0];
+          if (d > (dist[k] !== undefined ? dist[k] : 1e18)) continue;
+          if (k !== src && hasUncovered(k)) {
+            var path = [], x = k;
+            while (x !== src) { path.unshift(x); x = prev[x]; }
+            return { target: k, path: path };
+          }
+          var adj = nodes[k].adj;
+          for (var i2 = 0; i2 < adj.length; i2++) {
+            var nk2 = adj[i2].other, nd = d + adj[i2].e.len;
+            if (nd < (dist[nk2] !== undefined ? dist[nk2] : 1e18)) { dist[nk2] = nd; prev[nk2] = k; heap.push(nd, nk2); }
+          }
+        }
+        return null;
+      }
+
+      while (remaining > 0 && guard++ < 50000) {
+        if (km >= target) break;
+        if (guard % 5000 === 0) setStatus("⏳ Calcul de l'itinéraire… " + km.toFixed(1) + " / " + target + " km");
+        var moved = false;
+        var adj = nodes[cur].adj;
+        for (var i = 0; i < adj.length; i++) {
+          if (!adj[i].e.covered) {
+            var e = adj[i].e;
+            e.covered = true;
+            cur = adj[i].other;
+            pushNode(cur);
+            remaining--; moved = true;
+            break;
+          }
+        }
+        if (!moved && remaining > 0) {
+          var res = dijkstraToUncovered(cur);
+          if (!res) break;
+          res.path.forEach(function (k) { pushNode(k); });
+          cur = res.target;
+        }
+      }
+
+      routeCoords = route;
+      setRoute();
+      var rkm = 0;
+      for (var i3 = 0; i3 < routeCoords.length - 1; i3++) rkm += distM(routeCoords[i3], routeCoords[i3 + 1]);
+      var leftMsg = (remaining > 0 && km >= target)
+        ? "<br>🎯 Objectif de " + target + " km atteint — il reste des rues à couvrir : relancez le calcul quand vous voulez pour la suite."
+        : "";
+      setStatus("🧭 Itinéraire prêt : <b style='color:#ff9f1c'>" + (rkm / 1000).toFixed(1) + " km</b> à courir." +
+        "<br>Réseau : " + ways.length + " rues, " + (totalLen / 1000).toFixed(1) + " km, dont " + (coveredLen / 1000).toFixed(1) + " km déjà courus (vos traits : " + ptsCount + " points)." +
+        leftMsg +
+        "<br>⚠️ Trajet glouton : logique mais pas mathématiquement optimal.");
+      document.getElementById("btnGpx").disabled = false;
+      document.getElementById("btnGpx").style.opacity = 1;
+    } catch (err) {
+      setStatus("❌ " + (err.message || err) + " — réessayez dans quelques minutes (services Overpass publics).");
+    }
+    routing2 = false;
+  }
+  var routing2 = false;
+
   /* ===== UI ===== */
   function setMode(m) {
     mode = m;
-    ["btnSeg", "btnFree", "btnPan", "btnErase"].forEach(function (id) {
+    ["btnSeg", "btnFree", "btnPan", "btnErase", "btnStart"].forEach(function (id) {
       document.getElementById(id).classList.remove("active");
     });
-    var ids = { seg: "btnSeg", free: "btnFree", pan: "btnPan", erase: "btnErase" };
+    var ids = { seg: "btnSeg", free: "btnFree", pan: "btnPan", erase: "btnErase", start: "btnStart" };
     document.getElementById(ids[m]).classList.add("active");
     if (m === "pan") { map.dragPan.enable(); canvas.style.cursor = ""; }
     else {
@@ -582,6 +832,8 @@
     }
     map.doubleClickZoom[m === "seg" ? "disable" : "enable"]();
     if (m !== "seg") { segCoords = []; hoverLL = null; renderAll(); }
+    if (m === "start") setStatus("🧭 Cliquez votre point de départ sur la carte (marche avec l'aimant si actif).");
+    else setStatus("");
   }
   document.getElementById("btnSeg").onclick = function () { setMode("seg"); };
   document.getElementById("btnFree").onclick = function () { setMode("free"); };
@@ -590,6 +842,7 @@
   document.getElementById("btnSnap").onclick = function () {
     snap = this.classList.toggle("active");
   };
+  document.getElementById("btnStart").onclick = function () { setMode("start"); };
 
   var pal = document.getElementById("palette");
   COLORS.forEach(function (o, i) {
@@ -683,6 +936,24 @@
     strokes.forEach(function (s) { if (s.color === VIOLET) { s.color = "#22ff88"; n++; } });
     if (n) update();
     else alert("Aucun trait violet à valider.");
+  };
+  document.getElementById("btnGpx").onclick = function () {
+    if (routeCoords.length < 2) return;
+    var pts = routeCoords.map(function (c) {
+      return '<trkpt lat="' + c[1].toFixed(6) + '" lon="' + c[0].toFixed(6) + '"></trkpt>';
+    }).join("");
+    var gpx = '<?xml version="1.0" encoding="UTF-8"?>\n' +
+      '<gpx version="1.1" creator="Paris Run Map 3D" xmlns="http://www.topografix.com/GPX/1/1">' +
+      '<trk><name>Itinéraire rues restantes - Paris</name><trkseg>' + pts + '</trkseg></trk></gpx>';
+    var blob = new Blob([gpx], { type: "application/gpx+xml" });
+    dl(URL.createObjectURL(blob), "paris-itineraire.gpx");
+  };
+  document.getElementById("btnRouteClear").onclick = function () {
+    routeCoords = [];
+    setRoute();
+    document.getElementById("btnGpx").disabled = true;
+    document.getElementById("btnGpx").style.opacity = 0.5;
+    setStatus("");
   };
   document.getElementById("btnImp").onclick = function () { document.getElementById("fileImp").click(); };
   document.getElementById("fileImp").onchange = function () {
