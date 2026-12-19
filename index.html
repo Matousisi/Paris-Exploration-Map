@@ -107,6 +107,7 @@
     <button id="tglB" class="active">🏢 Bâtiments</button>
     <button id="tglR" class="active">🛣️ Rues</button>
     <button id="tglN" class="active">🏷️ Noms</button>
+    <button id="tglP" class="active">🌿 Chemins</button>
   </div>
 
   <div class="lbl">Données</div>
@@ -136,7 +137,7 @@
   <div class="stats" id="stats"></div>
 </div>
 
-<div class="hint">📏 clic : point (aimanté à la rue si 🧲 actif) · double-clic ou Entrée : terminer · Échap : annuler · clic droit : pivoter</div>
+<div class="hint">📏 clic : point (aimanté si 🧲 actif) · clic droit ou Entrée : terminer · Échap : annuler · bord d'écran : défilement auto · molette : zoom</div>
 
 <div class="modal" id="fallback"><div class="box">
   <h2>🕶️ L'aperçu est limité ici</h2>
@@ -275,6 +276,16 @@
             "line-width": ["interpolate", ["linear"], ["zoom"],
               11, ["match", ["get", "class"], "motorway", 1.6, "trunk", 1.4, "primary", 1.1, 0.7],
               15, ["match", ["get", "class"], "motorway", 6, "trunk", 5, "primary", 4, 2.6]]
+          } },
+        { id: "paths", type: "line", source: "ofm", "source-layer": "transportation",
+          minzoom: 13,
+          filter: ["all",
+            ["match", ["get", "class"], ["path", "footway"], true, false],
+            ["!=", ["get", "subclass"], "sidewalk"]],
+          paint: {
+            "line-color": "#1c2a1e",
+            "line-width": ["interpolate", ["linear"], ["zoom"], 14, 0.8, 17, 2.5],
+            "line-opacity": 0.9
           } },
         { id: "buildings", type: "fill-extrusion", source: "ofm", "source-layer": "building",
           paint: {
@@ -459,7 +470,7 @@
     if (mode !== "seg" || !lastClient) return;
     var r = map.getCanvas().getBoundingClientRect();
     var x = lastClient.x - r.left, y = lastClient.y - r.top;
-    var M = 50, sp = 8;
+    var M = 100, sp = 14;
     var vx = x < M ? -sp * (1 - x / M) : (x > r.width - M ? sp * (1 - (r.width - x) / M) : 0);
     var vy = y < M ? -sp * (1 - y / M) : (y > r.height - M ? sp * (1 - (r.height - y) / M) : 0);
     if (vx || vy) {
@@ -527,6 +538,13 @@
   });
   canvas.addEventListener("dblclick", function (e) {
     if (mode === "seg") { e.preventDefault(); endSeg(); }
+  });
+  canvas.addEventListener("contextmenu", function (e) {
+    if (mode === "seg" && segCoords.length) {
+      e.preventDefault();
+      if (segCoords.length >= 2) endSeg();
+      else { segCoords = []; hoverLL = null; renderAll(); }
+    }
   });
   window.addEventListener("keydown", function (e) {
     if (mode !== "seg") return;
@@ -891,6 +909,10 @@
   document.getElementById("tglN").onclick = function () {
     var v = this.classList.toggle("active");
     map.setLayoutProperty("street-names", "visibility", v ? "visible" : "none");
+  };
+  document.getElementById("tglP").onclick = function () {
+    var v = this.classList.toggle("active");
+    map.setLayoutProperty("paths", "visibility", v ? "visible" : "none");
   };
 
   document.getElementById("btnGeo").onclick = function () {
