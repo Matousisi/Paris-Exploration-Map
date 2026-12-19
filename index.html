@@ -267,7 +267,7 @@
           filter: ["in", ["get", "class"], ["literal", ["park", "grass", "forest", "cemetery"]]],
           paint: { "fill-color": "#0a120c", "fill-opacity": 0.8 } },
         { id: "roads", type: "line", source: "ofm", "source-layer": "transportation",
-          filter: ["match", ["get", "class"], ["footway", "cycleway", "service", "track", "bridleway"], false, true],
+          filter: ["match", ["get", "class"], ["motorway", "trunk", "primary", "secondary", "tertiary", "minor"], true, false],
           paint: {
             "line-color": ["match", ["get", "class"],
               "motorway", "#39445c", "trunk", "#333d52", "primary", "#2d3648",
