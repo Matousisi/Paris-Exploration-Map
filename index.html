@@ -73,6 +73,7 @@
 
   <div class="row" id="modeRow">
     <button id="btnSeg" class="active">📏 Trait</button>
+    <button id="btnSegFree">🖊 Trait libre</button>
     <button id="btnFree">✍️ Libre</button>
     <button id="btnPan">🖐 Naviguer</button>
     <button id="btnErase">🧽 Gommer</button>
@@ -90,6 +91,9 @@
 
   <div class="lbl">Épaisseur : <span id="wVal">3</span></div>
   <input type="range" id="width" min="1" max="10" step="0.5" value="3" />
+
+  <div class="lbl">Gomme : <span id="eVal">18</span></div>
+  <input type="range" id="eraser" min="6" max="60" step="1" value="18" />
 
   <div class="row">
     <button id="btnUndo">↩︎ Annuler</button>
@@ -381,7 +385,7 @@
 
   /* ===== Dessin ===== */
   var drawing = false, curCoords = [], lastPt = null;
-  var segCoords = [], hoverLL = null;
+  var segCoords = [], hoverLL = null, segMarks = [];
   var snap = true, routing = false;
 
   function fetchJson(url) { return fetch(url).then(function (r) { return r.json(); }); }
@@ -407,6 +411,7 @@
   async function addSegPoint(ll) {
     if (routing) return;
     routing = true;
+    var before = segCoords.length;
     var lon = ll[0], lat = ll[1];
     try {
       var n = await fetchJson("https://router.project-osrm.org/nearest/v1/driving/" + lon + "," + lat + "?number=1");
@@ -434,6 +439,7 @@
       if (ep) { lon = ep[0]; lat = ep[1]; }
       segCoords.push([lon, lat]);
     }
+    if (segCoords.length > before) segMarks.push(before);
     routing = false;
     renderAll();
   }
@@ -467,7 +473,7 @@
   /* Défilement automatique quand la souris approche d'un bord (mode Trait) */
   var lastClient = null;
   setInterval(function () {
-    if (mode !== "seg" || !lastClient) return;
+    if ((mode !== "seg" && mode !== "seglibre") || !lastClient) return;
     var r = map.getCanvas().getBoundingClientRect();
     var x = lastClient.x - r.left, y = lastClient.y - r.top;
     var M = 100, sp = 14;
@@ -493,11 +499,11 @@
       curCoords.push([ll.lng, ll.lat]);
       canvas.setPointerCapture(e.pointerId);
       canvas.style.cursor = "crosshair";
-    } else if (mode === "seg") {
+    } else if (mode === "seg" || mode === "seglibre") {
       e.preventDefault();
       var ll2 = unproject(e);
-      if (snap) addSegPoint([ll2.lng, ll2.lat]);
-      else { segCoords.push([ll2.lng, ll2.lat]); renderAll(); }
+      if (mode === "seg" && snap) addSegPoint([ll2.lng, ll2.lat]);
+      else { segMarks.push(segCoords.length); segCoords.push([ll2.lng, ll2.lat]); renderAll(); }
     } else if (mode === "erase") {
       eraseAt(e);
     } else if (mode === "start") {
@@ -507,6 +513,8 @@
   });
   canvas.addEventListener("pointermove", function (e) {
     lastClient = { x: e.clientX, y: e.clientY };
+    moveHalo(e);
+    if (mode === "erase" && e.buttons === 1) eraseAt(e);
     if (mode === "free" && drawing) {
       var ll = unproject(e);
       var p = map.project(ll);
@@ -514,7 +522,7 @@
       lastPt = p;
       curCoords.push([ll.lng, ll.lat]);
       renderAll();
-    } else if (mode === "seg" && segCoords.length) {
+    } else if ((mode === "seg" || mode === "seglibre") && segCoords.length) {
       var ll2 = unproject(e);
       hoverLL = [ll2.lng, ll2.lat];
       renderAll();
@@ -537,26 +545,26 @@
     if (mode === "free") endStroke();
   });
   canvas.addEventListener("dblclick", function (e) {
-    if (mode === "seg") { e.preventDefault(); endSeg(); }
+    if (mode === "seg" || mode === "seglibre") { e.preventDefault(); endSeg(); }
   });
   canvas.addEventListener("contextmenu", function (e) {
-    if (mode === "seg" && segCoords.length) {
+    if ((mode === "seg" || mode === "seglibre") && segCoords.length) {
       e.preventDefault();
       if (segCoords.length >= 2) endSeg();
-      else { segCoords = []; hoverLL = null; renderAll(); }
+      else { segCoords = []; hoverLL = null; segMarks = []; renderAll(); }
     }
   });
   window.addEventListener("keydown", function (e) {
-    if (mode !== "seg") return;
+    if (mode !== "seg" && mode !== "seglibre") return;
     if (e.key === "Enter") endSeg();
-    else if (e.key === "Escape") { segCoords = []; hoverLL = null; renderAll(); }
+    else if (e.key === "Escape") { segCoords = []; hoverLL = null; segMarks = []; renderAll(); }
   });
 
   function endSeg() {
     if (segCoords.length >= 2) {
-      strokes.push({ color: curColor, width: curWidth, coords: segCoords });
+      strokes.push({ color: curColor, width: curWidth, coords: segCoords, marks: segMarks.slice() });
     }
-    segCoords = []; hoverLL = null;
+    segCoords = []; hoverLL = null; segMarks = [];
     update();
   }
 
@@ -581,7 +589,7 @@
   function eraseAt(e) {
     var ll = unproject(e);
     var c = map.project(ll);
-    var R = 18;
+    var R = eraserR;
     var out = [];
     strokes.forEach(function (s) {
       if (s.coords.length < 2) { out.push(s); return; }
@@ -836,24 +844,44 @@
   var routing2 = false;
 
   /* ===== UI ===== */
+  /* Halo de la gomme */
+  var halo = document.createElement("div");
+  halo.style.cssText = "position:fixed;border:2px solid #ff2d3f;background:rgba(255,45,63,.10);" +
+    "border-radius:50%;pointer-events:none;z-index:40;display:none;transform:translate(-50%,-50%);";
+  document.body.appendChild(halo);
+  var eraserR = 18;
+  function moveHalo(e) {
+    halo.style.left = e.clientX + "px";
+    halo.style.top = e.clientY + "px";
+    halo.style.width = halo.style.height = (eraserR * 2) + "px";
+  }
+  document.getElementById("eraser").oninput = function () {
+    eraserR = parseFloat(this.value);
+    document.getElementById("eVal").textContent = eraserR;
+    if (lastClient) moveHalo({ clientX: lastClient.x, clientY: lastClient.y });
+  };
+
   function setMode(m) {
     mode = m;
-    ["btnSeg", "btnFree", "btnPan", "btnErase", "btnStart"].forEach(function (id) {
+    ["btnSeg", "btnSegFree", "btnFree", "btnPan", "btnErase", "btnStart"].forEach(function (id) {
       document.getElementById(id).classList.remove("active");
     });
-    var ids = { seg: "btnSeg", free: "btnFree", pan: "btnPan", erase: "btnErase", start: "btnStart" };
+    var ids = { seg: "btnSeg", seglibre: "btnSegFree", free: "btnFree", pan: "btnPan", erase: "btnErase", start: "btnStart" };
     document.getElementById(ids[m]).classList.add("active");
     if (m === "pan") { map.dragPan.enable(); canvas.style.cursor = ""; }
     else {
       map.dragPan.disable();
       canvas.style.cursor = "crosshair";
     }
-    map.doubleClickZoom[m === "seg" ? "disable" : "enable"]();
-    if (m !== "seg") { segCoords = []; hoverLL = null; renderAll(); }
+    halo.style.display = (m === "erase") ? "block" : "none";
+    map.doubleClickZoom[(m === "seg" || m === "seglibre") ? "disable" : "enable"]();
+    if (m !== "seg" && m !== "seglibre") { segCoords = []; hoverLL = null; segMarks = []; renderAll(); }
     if (m === "start") setStatus("🧭 Cliquez votre point de départ sur la carte (marche avec l'aimant si actif).");
+    else if (m === "seglibre") setStatus("🖊 Cliquez pour placer des points libres (aucune aimantation) · clic droit : terminer");
     else setStatus("");
   }
   document.getElementById("btnSeg").onclick = function () { setMode("seg"); };
+  document.getElementById("btnSegFree").onclick = function () { setMode("seglibre"); };
   document.getElementById("btnFree").onclick = function () { setMode("free"); };
   document.getElementById("btnPan").onclick = function () { setMode("pan"); };
   document.getElementById("btnErase").onclick = function () { setMode("erase"); };
@@ -882,7 +910,30 @@
     curWidth = parseFloat(this.value);
     document.getElementById("wVal").textContent = curWidth;
   };
-  document.getElementById("btnUndo").onclick = function () { strokes.pop(); update(); };
+  document.getElementById("btnUndo").onclick = function () {
+    /* Annule la dernière portion du trait en cours, sinon la dernière portion du dernier trait */
+    if ((mode === "seg" || mode === "seglibre") && segCoords.length) {
+      if (segMarks.length > 1) {
+        segMarks.pop();
+        segCoords = segCoords.slice(0, segMarks[segMarks.length - 1]);
+      } else {
+        segCoords = []; segMarks = []; hoverLL = null;
+      }
+      renderAll();
+      return;
+    }
+    var s = strokes[strokes.length - 1];
+    if (!s) return;
+    var m = s.marks;
+    if (m && m.length > 1) {
+      m.pop();
+      s.coords = s.coords.slice(0, m[m.length - 1]);
+      if (s.coords.length < 2) strokes.pop();
+    } else {
+      strokes.pop();
+    }
+    update();
+  };
 
   document.getElementById("btn3d").onclick = function () {
     this.classList.add("active"); document.getElementById("btn2d").classList.remove("active");
